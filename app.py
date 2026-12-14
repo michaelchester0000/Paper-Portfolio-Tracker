@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
 import market
 import storage
-from portfolio import TradeError, replay, trade_value
+from portfolio import OPTION_MULTIPLIER, Position, TradeError, is_option, position_key, replay, trade_value
 
 CURRENCIES = ["USD", "CAD"]
 
@@ -40,6 +40,36 @@ def close_on(ticker: str, on: date):
     return market.get_close_on(ticker, on)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def option_expiries(ticker: str) -> list[str]:
+    return market.get_option_expiries(ticker)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def option_chain(ticker: str, expiry: str, option_type: str):
+    return market.get_option_chain(ticker, expiry, option_type)
+
+
+def option_price(pos: Position) -> tuple[float | None, bool]:
+    """(premium per share in the contract's currency, expired?) for an option position.
+
+    Live contracts use the chain's bid/ask midpoint (or last trade). Expired ones are
+    worth their intrinsic value at the underlying's close on the expiry date.
+    """
+    expiry = date.fromisoformat(pos.expiry)
+    if expiry < date.today():
+        s = close_on(pos.underlying, expiry)
+        if s is None:
+            return None, True
+        intrinsic = s - pos.strike if pos.option_type == "CALL" else pos.strike - s
+        return max(0.0, intrinsic), True
+    df = option_chain(pos.underlying, pos.expiry, pos.option_type)
+    if df is None:
+        return None, False
+    match = df[(df["strike"] - pos.strike).abs() < 1e-6]
+    return (market.option_mark(match.iloc[0]) if not match.empty else None), False
+
+
 # ---------------------------------------------------------------- formatting
 
 def money(v: float, ccy: str, signed: bool = False) -> str:
@@ -63,6 +93,11 @@ def gain_color(v) -> str:
     return "color: #1a7f37" if v > 0 else ("color: #cf222e" if v < 0 else "")
 
 
+def dash(fmt: str):
+    """Formatter that shows — for missing values."""
+    return lambda v: "—" if v is None or pd.isna(v) else fmt.format(v)
+
+
 # ------------------------------------------------------------------ navigation
 
 def go(view, rerun: bool = True) -> None:
@@ -82,10 +117,12 @@ def summarize(pf: dict) -> dict:
     ccy = pf["currency"]
     trades = storage.list_trades(pf["id"])
     book = replay(pf["starting_cash"], trades)
+    today = date.today()
 
-    rows, unpriced = [], []
+    rows, option_rows, unpriced = [], [], []
     holdings_value = unrealized = 0.0
-    for pos in sorted(book.open_positions, key=lambda p: p.ticker):
+
+    for pos in sorted(book.stocks, key=lambda p: p.ticker):
         q = quote(pos.ticker)
         rate = fx_live(q.currency, ccy) if q else None
         if q and rate:
@@ -112,14 +149,46 @@ def summarize(pf: dict) -> dict:
             }
         )
 
+    for pos in sorted(book.options, key=lambda p: (p.underlying, p.expiry, p.strike)):
+        premium, expired = option_price(pos)
+        rate = fx_live(pos.price_currency, ccy)
+        if premium is not None and rate:
+            value = pos.shares * premium * OPTION_MULTIPLIER * rate
+        else:
+            value = pos.cost
+            if not expired:
+                unpriced.append(pos.ticker)
+        gl = value - pos.cost
+        holdings_value += value
+        unrealized += gl
+        days_left = (date.fromisoformat(pos.expiry) - today).days
+        option_rows.append(
+            {
+                "Contract": pos.ticker,
+                "Type": pos.option_type,
+                "Strike": pos.strike,
+                "Expiry": pos.expiry,
+                "Days left": "expired" if expired else str(days_left),
+                "Contracts": pos.shares,
+                f"Avg premium ({ccy})": pos.avg_cost / OPTION_MULTIPLIER,
+                "Premium now": premium,
+                "Price ccy": pos.price_currency,
+                f"Market value ({ccy})": value,
+                f"Unrealized G/L ({ccy})": gl,
+                "G/L %": pct(gl, pos.cost),
+                "Weight %": 0.0,
+            }
+        )
+
     total = book.cash + holdings_value
-    for r in rows:
+    for r in rows + option_rows:
         r["Weight %"] = pct(r[f"Market value ({ccy})"], total)
 
     return {
         "trades": trades,
         "book": book,
         "rows": rows,
+        "option_rows": option_rows,
         "unpriced": unpriced,
         "cash": book.cash,
         "holdings_value": holdings_value,
@@ -177,7 +246,7 @@ def view_overview() -> None:
                     "Total value": s["total"],
                     "Gain/Loss": s["gain"],
                     "Gain/Loss %": pct(s["gain"], p["starting_cash"]),
-                    "Positions": len(s["rows"]),
+                    "Positions": len(s["rows"]) + len(s["option_rows"]),
                     "Description": p["description"],
                 }
             )
@@ -222,8 +291,10 @@ def view_new() -> None:
                 go(("portfolio", pid))
 
 
+# ------------------------------------------------------------- trade panels
+
 def toggle_trade(pid: int, ticker: str, side: str) -> None:
-    """Button callback: open (or close, if already open) the inline trade panel for a row."""
+    """Button callback: open (or close, if already open) the inline panel for a row."""
     key = f"open_trade_{pid}"
     st.session_state[key] = None if st.session_state.get(key) == (ticker, side) else (ticker, side)
 
@@ -232,8 +303,45 @@ def close_trade(pid: int) -> None:
     st.session_state[f"open_trade_{pid}"] = None
 
 
+def fx_input(from_ccy: str, to_ccy: str, trade_date: date, key: str) -> float:
+    """FX rate field: hidden when currencies match, else prefilled for the trade date."""
+    if from_ccy == to_ccy:
+        st.text_input("FX rate", value="—  (same currency)", disabled=True, key=f"fxna_{key}")
+        return 1.0
+    is_today = trade_date >= date.today()
+    default_rate = fx_live(from_ccy, to_ccy) if is_today else fx_on(from_ccy, to_ccy, trade_date)
+    rate = st.number_input(
+        f"FX rate ({from_ccy} → {to_ccy})", min_value=0.0001,
+        value=round(float(default_rate or 1.0), 6), step=0.0001, format="%.6f",
+        key=f"fx_{key}_{trade_date}",
+    )
+    if default_rate is None:
+        st.warning(f"Couldn't fetch {from_ccy}→{to_ccy}; enter it manually.")
+    return rate
+
+
+def submit_row(pf: dict, s: dict, candidate: dict, k: str, label: str) -> bool:
+    """Cost line + Record/Cancel buttons. Returns True if the trade validated and was clicked."""
+    pid, ccy = pf["id"], pf["currency"]
+    verb = "Cost" if candidate["side"] == "BUY" else "Proceeds"
+    b0, b1, b2 = st.columns([4, 1, 1], vertical_alignment="center")
+    b0.markdown(
+        esc(f"**{verb}: {money(trade_value(candidate), ccy)}** · cash available now: {money(s['cash'], ccy)}")
+    )
+    record = b1.button(label, type="primary", key=f"submit_{k}", use_container_width=True)
+    b2.button("Cancel", key=f"cancel_{k}", on_click=close_trade, args=(pid,), use_container_width=True)
+    if not record:
+        return False
+    try:
+        replay(pf["starting_cash"], s["trades"] + [candidate])
+    except TradeError as e:
+        st.error(esc(str(e)))
+        return False
+    return True
+
+
 def trade_panel(pf: dict, s: dict, ticker: str, side: str, q, pos) -> None:
-    """Inline buy/sell entry shown under a watchlist row."""
+    """Inline stock buy/sell entry shown under a watchlist row."""
     pid, ccy = pf["id"], pf["currency"]
     k = f"{pid}_{ticker}_{side}"
     today = date.today()
@@ -258,18 +366,7 @@ def trade_panel(pf: dict, s: dict, ticker: str, side: str, q, pos) -> None:
                 help=None if is_today else f"Close on {trade_date:%b %d, %Y}: {ref_price:,.2f}",
             )
         with c3:
-            if q.currency == ccy:
-                rate = 1.0
-                st.text_input("FX rate", value="—  (same currency)", disabled=True, key=f"fxna_{k}")
-            else:
-                default_rate = fx_live(q.currency, ccy) if is_today else fx_on(q.currency, ccy, trade_date)
-                rate = st.number_input(
-                    f"FX rate ({q.currency} → {ccy})", min_value=0.0001,
-                    value=round(float(default_rate or 1.0), 6), step=0.0001, format="%.6f",
-                    key=f"fx_{k}_{trade_date}",
-                )
-                if default_rate is None:
-                    st.warning(f"Couldn't fetch {q.currency}→{ccy}; enter it manually.")
+            rate = fx_input(q.currency, ccy, trade_date, k)
 
         candidate = {
             "id": None,
@@ -281,20 +378,7 @@ def trade_panel(pf: dict, s: dict, ticker: str, side: str, q, pos) -> None:
             "fx_rate": rate,
             "trade_date": trade_date.isoformat(),
         }
-        verb = "Cost" if side == "BUY" else "Proceeds"
-        b0, b1, b2 = st.columns([4, 1, 1], vertical_alignment="center")
-        b0.markdown(
-            esc(f"**{verb}: {money(trade_value(candidate), ccy)}** · cash available now: {money(s['cash'], ccy)}")
-        )
-        record = b1.button(f"Record {side.lower()}", type="primary", key=f"submit_{k}", use_container_width=True)
-        b2.button("Cancel", key=f"cancel_{k}", on_click=close_trade, args=(pid,), use_container_width=True)
-
-        if record:
-            try:
-                replay(pf["starting_cash"], s["trades"] + [candidate])
-            except TradeError as e:
-                st.error(esc(str(e)))
-                return
+        if submit_row(pf, s, candidate, k, f"Record {side.lower()}"):
             storage.add_trade(pid, ticker, side, shares, price, q.currency, rate, trade_date)
             storage.add_watch(pid, ticker)
             close_trade(pid)
@@ -302,9 +386,155 @@ def trade_panel(pf: dict, s: dict, ticker: str, side: str, q, pos) -> None:
             st.rerun()
 
 
+def strike_label(row) -> str:
+    parts = [f"{row['strike']:g}"]
+    if market._valid(row.get("lastPrice")):
+        parts.append(f"last {row['lastPrice']:.2f}")
+    if market._valid(row.get("bid")) and market._valid(row.get("ask")):
+        parts.append(f"bid {row['bid']:.2f} / ask {row['ask']:.2f}")
+    iv = row.get("impliedVolatility")
+    if iv is not None and not pd.isna(iv) and iv > 0:
+        parts.append(f"IV {iv * 100:.0f}%")
+    if row.get("inTheMoney"):
+        parts.append("ITM")
+    return "  ·  ".join(parts)
+
+
+def options_panel(pf: dict, s: dict, ticker: str, q, held_opts: list[Position]) -> None:
+    """Inline option entry: buy to open (pick or type a contract) or sell to close a held one."""
+    pid, ccy = pf["id"], pf["currency"]
+    k = f"{pid}_{ticker}_OPT"
+    today = date.today()
+
+    actions = ["Buy to open"] + (["Sell to close"] if held_opts else [])
+    if st.session_state.get(f"optact_{k}") not in actions:
+        st.session_state[f"optact_{k}"] = "Buy to open"
+    st.session_state.setdefault(f"opttype_{k}", "CALL")
+
+    with st.container(border=True):
+        a0, a1, a2 = st.columns([1.4, 1, 1.6])
+        with a0:
+            action = st.segmented_control("Action", actions, key=f"optact_{k}") or "Buy to open"
+        side = "BUY" if action == "Buy to open" else "SELL"
+        with a2:
+            trade_date = st.date_input("Trade date", value=today, max_value=today, key=f"optdate_{k}")
+
+        ref_premium, held = None, None
+        if side == "SELL":
+            by_label = {p.ticker: p for p in held_opts}
+            with a1:
+                label = st.selectbox("Contract", list(by_label), key=f"optsel_{k}")
+            held = by_label[label]
+            opt_type, strike, expiry = held.option_type, held.strike, date.fromisoformat(held.expiry)
+            ref_premium, _ = option_price(held)
+        else:
+            with a1:
+                opt_type = st.segmented_control("Type", ["CALL", "PUT"], key=f"opttype_{k}") or "CALL"
+            expiries = option_expiries(ticker)
+            manual = st.toggle(
+                "Enter strike & time to maturity manually",
+                value=not expiries, disabled=not expiries, key=f"optman_{k}",
+                help=None if expiries else f"Yahoo Finance has no option chain for {ticker}.",
+            )
+            r0, r1 = st.columns([1, 2])
+            if not manual:
+                with r0:
+                    expiry_s = st.selectbox(
+                        "Expiry", expiries, key=f"optexp_{k}",
+                        format_func=lambda d: f"{d}   ({(date.fromisoformat(d) - today).days} days)",
+                    )
+                expiry = date.fromisoformat(expiry_s)
+                df = option_chain(ticker, expiry_s, opt_type)
+                with r1:
+                    if df is None:
+                        st.warning("No contracts listed for this expiry. Switch to manual entry.")
+                        return
+                    rows = {float(r["strike"]): r for _, r in df.iterrows()}
+                    strikes = list(rows)
+                    nearest = min(range(len(strikes)), key=lambda i: abs(strikes[i] - q.price))
+                    strike = st.selectbox(
+                        f"Strike ({q.currency})  ·  {ticker} is at {q.price:,.2f}", strikes, index=nearest,
+                        format_func=lambda x: strike_label(rows[x]), key=f"optstrike_{k}_{opt_type}_{expiry_s}",
+                    )
+                ref_premium = market.option_mark(rows[strike])
+            else:
+                with r0:
+                    days = st.number_input(
+                        "Time to maturity (days)", min_value=0, value=30, step=1, key=f"optdays_{k}",
+                        help="Counted from the trade date.",
+                    )
+                expiry = trade_date + timedelta(days=int(days))
+                with r1:
+                    strike = st.number_input(
+                        f"Strike price ({q.currency})  ·  {ticker} is at {q.price:,.2f}", min_value=0.01,
+                        value=float(round(q.price)), step=1.0, format="%.2f", key=f"optstrike_manual_{k}",
+                    )
+
+        c0, c1, c2 = st.columns(3)
+        with c0:
+            default_qty = int(held.shares) if held else 1
+            contracts = st.number_input(
+                "Contracts", min_value=1, value=max(1, default_qty), step=1, key=f"optqty_{k}_{side}",
+                help=f"1 contract = {OPTION_MULTIPLIER} shares"
+                + (f" · you hold {held.shares:g}" if held else ""),
+            )
+        with c1:
+            premium = st.number_input(
+                f"Premium per share ({q.currency})", min_value=0.01,
+                value=round(float(ref_premium), 2) if ref_premium else 1.00, step=0.05, format="%.2f",
+                key=f"optprem_{k}_{side}_{opt_type}_{strike}_{expiry}_{trade_date}",
+                help="Prefilled with the bid/ask midpoint (or last trade) when Yahoo has one. "
+                "Edit to match your fill.",
+            )
+        with c2:
+            rate = fx_input(q.currency, ccy, trade_date, k)
+
+        days_to_maturity = (expiry - trade_date).days
+        breakeven = strike + premium if opt_type == "CALL" else strike - premium
+        st.caption(
+            esc(
+                f"{opt_type.title()} · strike {strike:,.2f} · expires {expiry:%b %d, %Y} "
+                f"({days_to_maturity} days to maturity) · breakeven at expiry {breakeven:,.2f} {q.currency}"
+            )
+        )
+
+        if side == "BUY" and days_to_maturity < 0:
+            st.error("This contract expires before the trade date.")
+            return
+
+        candidate = {
+            "id": None,
+            "ticker": ticker,
+            "side": side,
+            "shares": float(contracts),
+            "price": premium,
+            "price_currency": q.currency,
+            "fx_rate": rate,
+            "trade_date": trade_date.isoformat(),
+            "asset_type": "OPTION",
+            "option_type": opt_type,
+            "strike": float(strike),
+            "expiry": expiry.isoformat(),
+        }
+        if submit_row(pf, s, candidate, k, "Buy to open" if side == "BUY" else "Sell to close"):
+            storage.add_trade(
+                pid, ticker, side, contracts, premium, q.currency, rate, trade_date,
+                option_type=opt_type, strike=strike, expiry=expiry,
+            )
+            storage.add_watch(pid, ticker)
+            close_trade(pid)
+            st.toast(f"{action}: {contracts} × {position_key(candidate)}", icon="✅")
+            st.rerun()
+
+
+# ----------------------------------------------------------------- watchlist
+
 def watchlist(pf: dict, s: dict) -> None:
     pid, ccy = pf["id"], pf["currency"]
-    held = {p.ticker: p for p in s["book"].open_positions}
+    stocks = {p.ticker: p for p in s["book"].stocks}
+    opts_by_underlying: dict[str, list[Position]] = {}
+    for p in s["book"].options:
+        opts_by_underlying.setdefault(p.underlying, []).append(p)
 
     with st.form(f"wl_form_{pid}", clear_on_submit=True, border=False):
         c1, c2 = st.columns([4, 1], vertical_alignment="bottom")
@@ -325,20 +555,23 @@ def watchlist(pf: dict, s: dict) -> None:
 
     # Saved tickers, plus anything currently held (in case it predates the watchlist).
     saved = storage.list_watch(pid)
-    tickers = saved + sorted(t for t in held if t not in saved)
+    extra = (set(stocks) | set(opts_by_underlying)) - set(saved)
+    tickers = saved + sorted(extra)
     if not tickers:
         st.caption("Your watchlist is empty. Add a ticker above; tickers you buy are added automatically.")
         return
 
     open_trade = st.session_state.get(f"open_trade_{pid}")
-    widths = [1.2, 1.3, 1, 1, 1.5, 0.7, 0.7, 0.5]
+    widths = [1.1, 1.3, 0.9, 1.3, 1.3, 0.7, 0.7, 0.9, 0.45]
     head = st.columns(widths)
-    for col, label in zip(head, ["Ticker", "Price", "Day", "Shares owned", f"Value ({ccy})", "", "", ""]):
+    labels = ["Ticker", "Price", "Day", "Owned", f"Stock value ({ccy})", "", "", "", ""]
+    for col, label in zip(head, labels):
         col.markdown(f"**{label}**")
 
     for t in tickers:
         q = quote(t)
-        pos = held.get(t)
+        pos = stocks.get(t)
+        opts = opts_by_underlying.get(t, [])
         cols = st.columns(widths, vertical_alignment="center")
         cols[0].write(t)
         if q:
@@ -352,7 +585,10 @@ def watchlist(pf: dict, s: dict) -> None:
         else:
             cols[1].write("unavailable")
             cols[2].write("—")
-        cols[3].write(f"{pos.shares:g}" if pos else "0")
+        owned = f"{pos.shares:g} sh" if pos else "0"
+        if opts:
+            owned += f" · {sum(o.shares for o in opts):g} opt"
+        cols[3].write(owned)
         if pos and q:
             rate = fx_live(q.currency, ccy)
             cols[4].write(f"{pos.shares * q.price * rate:,.2f}" if rate else "—")
@@ -369,15 +605,25 @@ def watchlist(pf: dict, s: dict) -> None:
                 type="primary" if open_trade == (t, "SELL") else "secondary",
                 on_click=toggle_trade, args=(pid, t, "SELL"), disabled=q is None,
             )
-        if t in saved and cols[7].button("✕", key=f"unwatch_{pid}_{t}", help=f"Remove {t} from watchlist"):
+        cols[7].button(
+            "Options", key=f"wl_opt_{pid}_{t}", use_container_width=True,
+            type="primary" if open_trade == (t, "OPTION") else "secondary",
+            on_click=toggle_trade, args=(pid, t, "OPTION"), disabled=q is None,
+        )
+        if t in saved and cols[8].button("✕", key=f"unwatch_{pid}_{t}", help=f"Remove {t} from watchlist"):
             storage.remove_watch(pid, t)
             if open_trade and open_trade[0] == t:
                 close_trade(pid)
             st.rerun()
 
-        if q and open_trade and open_trade[0] == t and (open_trade[1] == "BUY" or pos):
-            trade_panel(pf, s, t, open_trade[1], q, pos)
+        if q and open_trade and open_trade[0] == t:
+            if open_trade[1] == "OPTION":
+                options_panel(pf, s, t, q, opts)
+            elif open_trade[1] == "BUY" or pos:
+                trade_panel(pf, s, t, open_trade[1], q, pos)
 
+
+# ------------------------------------------------------------------- history
 
 def trade_history(pf: dict, s: dict) -> None:
     ccy = pf["currency"]
@@ -386,16 +632,17 @@ def trade_history(pf: dict, s: dict) -> None:
         st.caption("No trades yet.")
         return
 
-    head = st.columns([1.3, 1.2, 0.8, 1, 1.4, 1, 1.6, 0.6])
-    for col, label in zip(head, ["Date", "Ticker", "Side", "Shares", "Price", "FX", f"Total ({ccy})", ""]):
+    widths = [1.1, 2, 0.7, 1, 1.4, 0.9, 1.4, 0.5]
+    head = st.columns(widths)
+    for col, label in zip(head, ["Date", "Instrument", "Side", "Qty", "Price / premium", "FX", f"Total ({ccy})", ""]):
         col.markdown(f"**{label}**")
 
     for t in reversed(trades):
-        cols = st.columns([1.3, 1.2, 0.8, 1, 1.4, 1, 1.6, 0.6])
+        cols = st.columns(widths)
         cols[0].write(t["trade_date"])
-        cols[1].write(t["ticker"])
+        cols[1].write(position_key(t))
         cols[2].markdown(f":{'green' if t['side'] == 'BUY' else 'red'}[{t['side']}]")
-        cols[3].write(f"{t['shares']:g}")
+        cols[3].write(f"{t['shares']:g} {'contracts' if is_option(t) else 'sh'}")
         cols[4].write(f"{t['price']:,.4f} {t['price_currency']}")
         cols[5].write("—" if t["fx_rate"] == 1 else f"{t['fx_rate']:.4f}")
         cols[6].write(f"{trade_value(t):,.2f}")
@@ -442,6 +689,52 @@ def portfolio_settings(pf: dict) -> None:
             go("overview")
 
 
+def holdings(pf: dict, s: dict) -> None:
+    ccy = pf["currency"]
+    gl_cols = [f"Unrealized G/L ({ccy})", "G/L %"]
+    if not s["rows"] and not s["option_rows"]:
+        st.caption("No open positions. Record a buy in the **Trade** tab.")
+        return
+
+    if s["rows"]:
+        st.markdown("**Stocks**")
+        df = pd.DataFrame(s["rows"])
+        styled = df.style.format(
+            {
+                "Shares": "{:g}",
+                f"Avg cost ({ccy})": "{:,.4f}",
+                "Last price": dash("{:,.2f}"),
+                f"Market value ({ccy})": "{:,.2f}",
+                f"Unrealized G/L ({ccy})": "{:+,.2f}",
+                "G/L %": "{:+.2f}%",
+                "Weight %": "{:.1f}%",
+            }
+        ).map(gain_color, subset=gl_cols)
+        st.dataframe(styled, hide_index=True, use_container_width=True)
+
+    if s["option_rows"]:
+        st.markdown("**Options**")
+        df = pd.DataFrame(s["option_rows"])
+        styled = df.style.format(
+            {
+                "Strike": "{:,.2f}",
+                "Contracts": "{:g}",
+                f"Avg premium ({ccy})": "{:,.2f}",
+                "Premium now": dash("{:,.2f}"),
+                f"Market value ({ccy})": "{:,.2f}",
+                f"Unrealized G/L ({ccy})": "{:+,.2f}",
+                "G/L %": "{:+.2f}%",
+                "Weight %": "{:.1f}%",
+            }
+        ).map(gain_color, subset=gl_cols)
+        st.dataframe(styled, hide_index=True, use_container_width=True)
+        st.caption(
+            f"1 contract = {OPTION_MULTIPLIER} shares. Live contracts are valued at the bid/ask midpoint; "
+            "expired ones at their intrinsic value on the expiry date. Close a position with "
+            "**Options → Sell to close** in the Trade tab."
+        )
+
+
 def view_portfolio(pid: int) -> None:
     pf = storage.get_portfolio(pid)
     if pf is None:
@@ -475,25 +768,7 @@ def view_portfolio(pid: int) -> None:
     tab_hold, tab_trade, tab_hist, tab_settings = st.tabs(["Holdings", "Trade", "Trade history", "Settings"])
 
     with tab_hold:
-        if s["rows"]:
-            df = pd.DataFrame(s["rows"])
-            gl_cols = [f"Unrealized G/L ({ccy})", "G/L %"]
-            styled = (
-                df.style.format(
-                    {
-                        "Shares": "{:g}",
-                        f"Avg cost ({ccy})": "{:,.4f}",
-                        "Last price": lambda v: "—" if pd.isna(v) else f"{v:,.2f}",
-                        f"Market value ({ccy})": "{:,.2f}",
-                        f"Unrealized G/L ({ccy})": "{:+,.2f}",
-                        "G/L %": "{:+.2f}%",
-                        "Weight %": "{:.1f}%",
-                    }
-                ).map(gain_color, subset=gl_cols)
-            )
-            st.dataframe(styled, hide_index=True, use_container_width=True)
-        else:
-            st.caption("No open positions. Record a buy in the **Trade** tab.")
+        holdings(pf, s)
 
     with tab_trade:
         watchlist(pf, s)

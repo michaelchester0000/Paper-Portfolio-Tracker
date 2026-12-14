@@ -66,6 +66,32 @@ def get_close_on(ticker: str, on: date) -> float | None:
     return close if _valid(close) else None
 
 
+def get_option_expiries(ticker: str) -> list[str]:
+    """Listed option expiry dates (ISO strings). Empty if Yahoo has no chain (e.g. most TSX tickers)."""
+    try:
+        return list(yf.Ticker(ticker).options)
+    except Exception:
+        return []
+
+
+def get_option_chain(ticker: str, expiry: str, option_type: str):
+    """DataFrame of contracts for one expiry: strike, lastPrice, bid, ask, impliedVolatility, …"""
+    try:
+        chain = yf.Ticker(ticker).option_chain(expiry)
+    except Exception:
+        return None
+    df = chain.calls if option_type == "CALL" else chain.puts
+    return df if df is not None and not df.empty else None
+
+
+def option_mark(row) -> float | None:
+    """Fair premium for one contract row: bid/ask midpoint when quoted, else last trade."""
+    bid, ask, last = row.get("bid"), row.get("ask"), row.get("lastPrice")
+    if _valid(bid) and _valid(ask):
+        return (float(bid) + float(ask)) / 2
+    return float(last) if _valid(last) else None
+
+
 def get_fx_rate(from_ccy: str, to_ccy: str, on: date | None = None) -> float | None:
     """How many `to_ccy` one unit of `from_ccy` buys (live, or on a past date)."""
     from_ccy, to_ccy = from_ccy.upper(), to_ccy.upper()

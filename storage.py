@@ -55,9 +55,22 @@ def _connect():
         conn.close()
 
 
+# Columns added after the first version; added to existing databases on startup.
+_TRADE_MIGRATIONS = {
+    "asset_type": "TEXT NOT NULL DEFAULT 'STOCK'",  # STOCK or OPTION
+    "option_type": "TEXT",                          # CALL or PUT (options only)
+    "strike": "REAL",                               # options only
+    "expiry": "TEXT",                               # ISO date, options only
+}
+
+
 def init_db() -> None:
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        existing = {r["name"] for r in conn.execute("PRAGMA table_info(trades)")}
+        for column, ddl in _TRADE_MIGRATIONS.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE trades ADD COLUMN {column} {ddl}")
 
 
 def _now() -> str:
@@ -114,11 +127,23 @@ def add_trade(
     price_currency: str,
     fx_rate: float,
     trade_date: date,
+    *,
+    option_type: str | None = None,
+    strike: float | None = None,
+    expiry: date | str | None = None,
 ) -> int:
+    """Record a stock trade, or an option trade when option_type/strike/expiry are given.
+
+    For options, `shares` is the number of contracts and `price` the premium per share.
+    """
+    asset_type = "OPTION" if option_type else "STOCK"
+    if isinstance(expiry, date):
+        expiry = expiry.isoformat()
     with _connect() as conn:
         cur = conn.execute(
             "INSERT INTO trades (portfolio_id, ticker, side, shares, price, price_currency, "
-            "fx_rate, trade_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "fx_rate, trade_date, created_at, asset_type, option_type, strike, expiry) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 portfolio_id,
                 ticker.upper().strip(),
@@ -129,6 +154,10 @@ def add_trade(
                 float(fx_rate),
                 trade_date.isoformat(),
                 _now(),
+                asset_type,
+                option_type,
+                float(strike) if strike is not None else None,
+                expiry,
             ),
         )
         return cur.lastrowid
